@@ -168,6 +168,42 @@ export function isPlannedForToday(plannedDate) {
   return plannedDate === todayISO();
 }
 
+/** Whole days from today until a YYYY-MM-DD date (negative = past) */
+export function daysUntil(dateStr) {
+  if (!dateStr) return null;
+  const target = new Date(`${dateStr}T00:00:00`);
+  if (isNaN(target.getTime())) return null;
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  return Math.round((target - today) / 86400000);
+}
+
+/**
+ * Purchase follow-up engine.
+ * A ticket with Purchase = YES and a planned date "reappears" for the admin
+ * when the planned date approaches or has passed.
+ * Returns null when the ticket needs no purchase follow-up.
+ */
+export function getPurchaseDueInfo(ticket) {
+  const purchase = (ticket.purchaseRequired || 'NO').toUpperCase();
+  if (purchase !== 'YES' || !ticket.plannedDate) return null;
+
+  const days = daysUntil(ticket.plannedDate);
+  if (days === null) return null;
+
+  if (days < 0) {
+    const n = Math.abs(days);
+    return { state: 'overdue', days, label: `${n} day${n > 1 ? 's' : ''} overdue`, color: '#DC2626', bg: '#FEF2F2', border: '#FCA5A5' };
+  }
+  if (days === 0) {
+    return { state: 'dueToday', days, label: 'Planned date is today', color: '#EA580C', bg: '#FFF7ED', border: '#FDBA74' };
+  }
+  if (days <= 2) {
+    return { state: 'approaching', days, label: `Due in ${days} day${days > 1 ? 's' : ''}`, color: '#D97706', bg: '#FFFBEB', border: '#FCD34D' };
+  }
+  return { state: 'scheduled', days, label: `Due in ${days} days`, color: '#2563EB', bg: '#EFF6FF', border: '#BFDBFE' };
+}
+
 /** Numeric urgency score for sorting (lower = more urgent) */
 export function urgencyScore(ticket) {
   const { urgency } = getSLAInfo(ticket.timestamp || ticket.createdAt);
@@ -188,8 +224,12 @@ export function computeStats(requests) {
     const { isOverdue } = getSLAInfo(r.timestamp || r.createdAt);
     return isOverdue && r.status !== 'Resolved';
   }).length;
-  const purchaseNeeded = requests.filter(r => r.purchaseRequired === 'YES').length;
+  const purchaseNeeded = requests.filter(r => (r.purchaseRequired || '').toUpperCase() === 'YES').length;
   const plannedToday   = requests.filter(r => isPlannedForToday(r.plannedDate) && r.status !== 'Resolved').length;
   const dueTomorrow    = requests.filter(r => isDueTomorrow(r.timestamp || r.createdAt) && r.status !== 'Resolved').length;
-  return { total, pending, high, critical, overdue, purchaseNeeded, plannedToday, dueTomorrow };
+  const purchaseOverdue = requests.filter(r => {
+    const info = getPurchaseDueInfo(r);
+    return info && (info.state === 'overdue' || info.state === 'dueToday');
+  }).length;
+  return { total, pending, high, critical, overdue, purchaseNeeded, plannedToday, dueTomorrow, purchaseOverdue };
 }

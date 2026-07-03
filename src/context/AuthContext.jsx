@@ -1,5 +1,6 @@
 import { createContext, useContext, useState, useEffect } from 'react';
 import { createToken, verifyToken, getStoredToken, clearToken } from '../utils/jwtUtils';
+import { setServiceUser } from '../services/sheetsService';
 
 const AuthContext = createContext(null);
 
@@ -20,6 +21,7 @@ export function AuthProvider({ children }) {
         if (payload) {
           setIsAdmin(true);
           setAdminUser(payload.sub);
+          setServiceUser(payload.sub);
         }
       }
       setAppReady(true);
@@ -32,6 +34,7 @@ export function AuthProvider({ children }) {
       await createToken(username.trim());
       setIsAdmin(true);
       setAdminUser(username.trim());
+      setServiceUser(username.trim());
       return { success: true };
     }
     return { success: false, error: 'Invalid credentials. Please try again.' };

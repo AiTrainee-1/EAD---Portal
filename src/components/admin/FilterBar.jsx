@@ -51,6 +51,7 @@ export default function FilterBar({ filters, onChange, count, total }) {
         <option value="">All</option>
         <option value="YES">🛒 Purchase Required</option>
         <option value="NO">No Purchase</option>
+        <option value="DONE">✓ Purchase Done</option>
       </select>
 
       {/* Sort */}

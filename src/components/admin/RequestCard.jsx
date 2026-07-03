@@ -2,16 +2,21 @@ import { useState } from 'react';
 import {
   ChevronDown, ChevronUp, Phone, Mail, CalendarDays, Building2,
   CheckCircle2, MessageSquare, Tag, X, ShoppingCart, ClipboardEdit,
-  Save, Clock, AlertCircle
+  Save, Clock, AlertCircle, History, Lock, ListChecks
 } from 'lucide-react';
-import { PRIORITY_CONFIG, STATUS_CONFIG, getSLAInfo, formatDate, STATUSES } from '../../utils/helpers';
-import { completeRequest, updateRequestDetails, updateRequestStatus, updatePurchaseStatus } from '../../services/sheetsService';
-import { PURCHASE_CONFIG, PURCHASE_OPTIONS } from '../../utils/helpers';
+import {
+  PRIORITY_CONFIG, STATUS_CONFIG, getSLAInfo, formatDate, STATUSES,
+  PURCHASE_CONFIG, PURCHASE_OPTIONS, getPurchaseDueInfo
+} from '../../utils/helpers';
+import {
+  completeRequest, updateRequestDetails, updateRequestStatus,
+  updatePurchaseStatus, updatePlannedDate, fetchHistory
+} from '../../services/sheetsService';
 
 // ── Signature element: SLA countdown ring ──
 function SLARing({ timestamp, size = 56 }) {
   const src = timestamp;
-  const { progress, isOverdue, label, color } = getSLAInfo(src);
+  const { progress, isOverdue, color } = getSLAInfo(src);
   const r    = (size / 2) - 5;
   const circ = 2 * Math.PI * r;
 
@@ -51,12 +56,36 @@ function SLARing({ timestamp, size = 56 }) {
   );
 }
 
-// ── Completion modal ──
+// ── Lifecycle checklist item ──
+function ChecklistItem({ done, blocked, label, detail }) {
+  const color = done ? 'var(--success)' : blocked ? '#DC2626' : 'var(--muted)';
+  return (
+    <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, padding: '8px 0' }}>
+      <span style={{ flexShrink: 0, marginTop: 1, color }}>
+        {done ? <CheckCircle2 size={16} /> : blocked ? <Lock size={16} /> : <Clock size={16} />}
+      </span>
+      <div>
+        <div style={{ fontSize: '0.875rem', fontWeight: 600, color: done ? 'var(--ink-1)' : color }}>{label}</div>
+        {detail && <div style={{ fontSize: '0.75rem', color: 'var(--muted)', marginTop: 1 }}>{detail}</div>}
+      </div>
+    </div>
+  );
+}
+
+// ── Completion modal with real-world lifecycle gating ──
 function CompleteModal({ ticket, localState, onClose, onDone }) {
   const [saving, setSaving] = useState(false);
+  const [error,  setError]  = useState('');
+
+  const purchase       = (localState.purchaseRequired || 'NO').toUpperCase();
+  const purchaseOk     = purchase !== 'YES';               // YES = still pending → blocked
+  const hasRemarks     = !!localState.remarks.trim();
+  const canSolve       = purchaseOk;
 
   async function submit() {
+    if (!canSolve) return;
     setSaving(true);
+    setError('');
     try {
       await completeRequest(ticket.ticketId, {
         remarks:          localState.remarks,
@@ -66,7 +95,10 @@ function CompleteModal({ ticket, localState, onClose, onDone }) {
       onDone(ticket.ticketId);
     } catch (err) {
       console.error(err);
-      onDone(ticket.ticketId); // optimistic
+      setError(err.code === 'PURCHASE_PENDING'
+        ? 'The backend blocked this: purchase is still pending. Mark it Done or No first.'
+        : `Could not complete the ticket: ${err.message || 'network error'}. Please retry.`);
+      setSaving(false);
     }
   }
 
@@ -84,23 +116,71 @@ function CompleteModal({ ticket, localState, onClose, onDone }) {
             <span style={{ fontSize: '0.8125rem' }}>{ticket.issue}</span>
           </div>
 
-          <p style={{ fontSize: '0.8125rem', color: 'var(--muted)', margin: '0 0 12px' }}>
-            This will move the ticket to <strong>Sheet2 (Completed)</strong> and set today as the
-            Actual Date. Admin notes will be saved too.
-          </p>
+          {/* ── Lifecycle checklist ── */}
+          <div style={{
+            border: '1px solid var(--border)', borderRadius: 'var(--r)',
+            padding: '6px 14px', marginBottom: 14, background: 'var(--surface)'
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '8px 0 4px', fontSize: '0.75rem', fontWeight: 700, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+              <ListChecks size={13} /> Resolution checklist
+            </div>
+            <ChecklistItem
+              done
+              label="Request received & tracked"
+              detail={`Submitted ${formatDate(ticket.timestamp || ticket.createdAt)}`}
+            />
+            <ChecklistItem
+              done={purchaseOk}
+              blocked={!purchaseOk}
+              label={purchaseOk
+                ? (purchase === 'DONE' ? 'Purchase completed & verified' : 'No purchase required')
+                : 'Purchase still pending'}
+              detail={!purchaseOk
+                ? 'Mark the Purchase Status as Done (bought & delivered) or No before solving.'
+                : localState.plannedDate ? `Planned date: ${localState.plannedDate}` : undefined}
+            />
+            <ChecklistItem
+              done={hasRemarks}
+              label={hasRemarks ? 'Resolution notes recorded' : 'Resolution notes (recommended)'}
+              detail={hasRemarks ? undefined : 'Adding remarks keeps the audit trail complete.'}
+            />
+            <ChecklistItem
+              done={false}
+              label="Move to Solved archive"
+              detail="Status set to Resolved, Actual Date stamped, row moved to Sheet2, history logged."
+            />
+          </div>
 
-          {localState.remarks && (
-            <div style={{ background: 'var(--primary-xlight)', border: '1px solid var(--primary-light)',
-              borderRadius: 'var(--r)', padding: '10px 14px', marginBottom: 12, fontSize: '0.8125rem',
-              color: 'var(--ink-2)' }}>
-              <strong style={{ color: 'var(--primary-dark)' }}>Remarks saved:</strong> {localState.remarks}
+          {!purchaseOk && (
+            <div style={{
+              background: '#FEF2F2', border: '1px solid #FCA5A5', borderRadius: 'var(--r)',
+              padding: '10px 14px', marginBottom: 12, fontSize: '0.8125rem', color: '#DC2626',
+              display: 'flex', alignItems: 'center', gap: 8
+            }}>
+              <Lock size={14} style={{ flexShrink: 0 }} />
+              This ticket cannot be solved yet — the purchase is still pending.
+            </div>
+          )}
+
+          {error && (
+            <div style={{
+              background: '#FEF2F2', border: '1px solid #FCA5A5', borderRadius: 'var(--r)',
+              padding: '10px 14px', marginBottom: 12, fontSize: '0.8125rem', color: '#DC2626',
+              display: 'flex', alignItems: 'center', gap: 8
+            }}>
+              <AlertCircle size={14} style={{ flexShrink: 0 }} />{error}
             </div>
           )}
 
           <div style={{ display: 'flex', gap: 10, marginTop: 8 }}>
             <button className="btn btn-outline btn-sm" onClick={onClose} style={{ flex: 1 }}>Cancel</button>
-            <button className="btn btn-success btn-sm" onClick={submit} disabled={saving} style={{ flex: 2 }}>
-              {saving ? 'Saving…' : '✓ Confirm Resolution'}
+            <button
+              className="btn btn-success btn-sm"
+              onClick={submit}
+              disabled={saving || !canSolve}
+              style={{ flex: 2, opacity: canSolve ? 1 : 0.5, cursor: canSolve ? 'pointer' : 'not-allowed' }}
+            >
+              {saving ? 'Saving…' : canSolve ? '✓ Confirm Resolution' : '🔒 Purchase Pending'}
             </button>
           </div>
         </div>
@@ -109,21 +189,108 @@ function CompleteModal({ ticket, localState, onClose, onDone }) {
   );
 }
 
+// ── Per-ticket history panel (audit trail from the History sheet) ──
+function TicketHistory({ ticketId }) {
+  const [items,   setItems]   = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [open,    setOpen]    = useState(false);
+
+  async function toggle() {
+    const next = !open;
+    setOpen(next);
+    if (next && items === null) {
+      setLoading(true);
+      try {
+        setItems(await fetchHistory(ticketId));
+      } catch {
+        setItems([]);
+      } finally {
+        setLoading(false);
+      }
+    }
+  }
+
+  return (
+    <div style={{ marginTop: 14 }}>
+      <button className="btn btn-outline btn-sm" onClick={toggle}
+        style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <History size={13} />
+        {open ? 'Hide History' : 'View History'}
+      </button>
+
+      {open && (
+        <div style={{
+          marginTop: 10, background: 'white', border: '1px solid var(--border)',
+          borderRadius: 'var(--r)', padding: '10px 14px', maxHeight: 220, overflowY: 'auto'
+        }}>
+          {loading ? (
+            <p style={{ fontSize: '0.8125rem', color: 'var(--muted)' }}>Loading history…</p>
+          ) : !items || items.length === 0 ? (
+            <p style={{ fontSize: '0.8125rem', color: 'var(--muted)' }}>
+              No history recorded yet for this ticket.
+            </p>
+          ) : (
+            items.map((h, i) => (
+              <div key={i} style={{
+                display: 'flex', gap: 8, padding: '6px 0',
+                borderBottom: i < items.length - 1 ? '1px solid var(--surface-2)' : 'none',
+                fontSize: '0.75rem'
+              }}>
+                <span style={{ color: 'var(--muted)', flexShrink: 0, minWidth: 118 }}>
+                  {formatDate(h.timestamp)}
+                </span>
+                <span style={{ color: 'var(--ink-2)' }}>
+                  <strong style={{ color: 'var(--primary-dark)' }}>{h.field || h.action}</strong>
+                  {h.oldValue || h.newValue
+                    ? <> : {h.oldValue ? <s style={{ color: 'var(--muted)' }}>{h.oldValue}</s> : '—'} → <strong>{h.newValue || '—'}</strong></>
+                    : null}
+                  <span style={{ color: 'var(--muted)' }}> · {h.updatedBy}</span>
+                </span>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Save-state indicator (Saving… / Synced / Failed) ──
+function SaveIndicator({ saving, flash, failed, errMsg }) {
+  if (saving) return (
+    <span style={{ fontSize: '0.6875rem', color: 'var(--muted)', display: 'flex', alignItems: 'center', gap: 4 }}>
+      <span style={{ width: 10, height: 10, border: '2px solid var(--border)', borderTopColor: 'var(--primary)', borderRadius: '50%', animation: 'spin 0.7s linear infinite', display: 'inline-block' }} />
+      Saving…
+    </span>
+  );
+  if (failed) return (
+    <span title={errMsg || 'Save failed'} style={{ fontSize: '0.6875rem', color: '#DC2626', display: 'flex', alignItems: 'center', gap: 4, cursor: 'help' }}>
+      <AlertCircle size={11} /> {errMsg && /Code\.gs|Redeploy|Unknown/i.test(errMsg) ? 'Backend outdated — redeploy Code.gs' : 'Save failed — retry'}
+    </span>
+  );
+  if (flash) return (
+    <span style={{ fontSize: '0.6875rem', color: 'var(--success)', display: 'flex', alignItems: 'center', gap: 4, animation: 'fadeIn 0.2s ease' }}>
+      <CheckCircle2 size={11} /> Synced to Sheet
+    </span>
+  );
+  return null;
+}
+
 // ── Main RequestCard ──
 export default function RequestCard({ ticket, onComplete }) {
-  const [expanded,       setExpanded]       = useState(false);
-  const [showComplete,   setShowComplete]   = useState(false);
-  const [savingAdmin,    setSavingAdmin]    = useState(false);
-  const [savedFlash,     setSavedFlash]     = useState(false);
-  const [statusSaving,   setStatusSaving]   = useState(false);
-  const [statusFlash,    setStatusFlash]    = useState(false);
-  const [purchaseSaving, setPurchaseSaving] = useState(false);
-  const [purchaseFlash,  setPurchaseFlash]  = useState(false);
+  const [expanded,     setExpanded]     = useState(false);
+  const [showComplete, setShowComplete] = useState(false);
+  const [savingAdmin,  setSavingAdmin]  = useState(false);
+  const [savedFlash,   setSavedFlash]   = useState(false);
+  const [savedFailed,  setSavedFailed]  = useState(false);
+  // Per-field save states: { status, purchase, planned } → 'saving'|'ok'|'fail'|null
+  const [fieldState,   setFieldState]   = useState({});
+  const [fieldErr,     setFieldErr]     = useState({});
 
   // Local editable state for admin fields
   const [adminFields, setAdminFields] = useState({
     remarks:          ticket.remarks          || '',
-    purchaseRequired: ticket.purchaseRequired || 'NO',
+    purchaseRequired: (ticket.purchaseRequired || 'NO').toUpperCase(),
     plannedDate:      ticket.plannedDate      || '',
     status:           ticket.status           || 'Open'
   });
@@ -132,51 +299,65 @@ export default function RequestCard({ ticket, onComplete }) {
     setAdminFields(p => ({ ...p, [key]: val }));
   }
 
-  // Auto-save status immediately on click
-  async function handleStatusChange(newStatus) {
-    updateAdmin('status', newStatus);
-    setStatusSaving(true);
+  function setField(field, state) {
+    setFieldState(p => ({ ...p, [field]: state }));
+    if (state === 'ok') setTimeout(() => setFieldState(p => (p[field] === 'ok' ? { ...p, [field]: null } : p)), 2500);
+  }
+
+  // Generic instant-save wrapper: optimistic UI, reverts on failure
+  async function autoSave(field, prevValue, apply, save) {
+    apply();
+    setField(field, 'saving');
     try {
-      await updateRequestStatus(ticket.ticketId, newStatus);
-      setStatusFlash(true);
-      setTimeout(() => setStatusFlash(false), 2500);
+      await save();
+      setField(field, 'ok');
+      setFieldErr(p => ({ ...p, [field]: '' }));
     } catch (err) {
       console.error(err);
-      setStatusFlash(true);
-      setTimeout(() => setStatusFlash(false), 2500);
-    } finally {
-      setStatusSaving(false);
+      setField(field, 'fail');
+      setFieldErr(p => ({ ...p, [field]: err.message || 'Save failed' }));
+      // revert the optimistic update so the UI reflects the real sheet state
+      prevValue();
     }
   }
 
-  // Auto-save purchase status immediately on click
-  async function handlePurchaseChange(newValue) {
-    updateAdmin('purchaseRequired', newValue);
-    setPurchaseSaving(true);
-    try {
-      await updatePurchaseStatus(ticket.ticketId, newValue);
-      setPurchaseFlash(true);
-      setTimeout(() => setPurchaseFlash(false), 2500);
-    } catch (err) {
-      console.error(err);
-      setPurchaseFlash(true);
-      setTimeout(() => setPurchaseFlash(false), 2500);
-    } finally {
-      setPurchaseSaving(false);
-    }
+  function handleStatusChange(newStatus) {
+    const prev = adminFields.status;
+    autoSave('status',
+      () => updateAdmin('status', prev),
+      () => updateAdmin('status', newStatus),
+      () => updateRequestStatus(ticket.ticketId, newStatus)
+    );
+  }
+
+  function handlePurchaseChange(newValue) {
+    const prev = adminFields.purchaseRequired;
+    autoSave('purchase',
+      () => updateAdmin('purchaseRequired', prev),
+      () => updateAdmin('purchaseRequired', newValue),
+      () => updatePurchaseStatus(ticket.ticketId, newValue)
+    );
+  }
+
+  function handlePlannedDateChange(newDate) {
+    const prev = adminFields.plannedDate;
+    autoSave('planned',
+      () => updateAdmin('plannedDate', prev),
+      () => updateAdmin('plannedDate', newDate),
+      () => updatePlannedDate(ticket.ticketId, newDate)
+    );
   }
 
   async function saveAdminFields() {
     setSavingAdmin(true);
+    setSavedFailed(false);
     try {
       await updateRequestDetails(ticket.ticketId, adminFields);
       setSavedFlash(true);
       setTimeout(() => setSavedFlash(false), 2000);
     } catch (err) {
       console.error(err);
-      // still flash success (optimistic)
-      setSavedFlash(true);
-      setTimeout(() => setSavedFlash(false), 2000);
+      setSavedFailed(true);
     } finally {
       setSavingAdmin(false);
     }
@@ -186,6 +367,7 @@ export default function RequestCard({ ticket, onComplete }) {
   const statusCfg = STATUS_CONFIG[adminFields.status] || STATUS_CONFIG['Open'];
   const { isOverdue, label: slaLabel, color: slaColor } = getSLAInfo(ticket.timestamp || ticket.createdAt);
   const hasPurchase = adminFields.purchaseRequired === 'YES' || adminFields.purchaseRequired === 'DONE';
+  const purchaseDue = getPurchaseDueInfo({ ...ticket, ...adminFields });
 
   return (
     <>
@@ -231,6 +413,15 @@ export default function RequestCard({ ticket, onComplete }) {
                   </span>
                 );
               })()}
+              {/* Purchase follow-up alert badge */}
+              {purchaseDue && purchaseDue.state !== 'scheduled' && (
+                <span className="badge" style={{
+                  background: purchaseDue.bg, color: purchaseDue.color,
+                  border: `1px solid ${purchaseDue.border}`, fontWeight: 700
+                }}>
+                  {purchaseDue.state === 'overdue' ? '🔴' : purchaseDue.state === 'dueToday' ? '🟠' : '🟡'} Purchase: {purchaseDue.label}
+                </span>
+              )}
             </div>
 
             <div className="request-name">{ticket.name}</div>
@@ -240,7 +431,9 @@ export default function RequestCard({ ticket, onComplete }) {
             <div className="request-meta">
               <span className="meta-item"><Mail size={11} />{ticket.email}</span>
               <span className="meta-item"><Phone size={11} />{ticket.contactNumber || ticket.contactno}</span>
-              <span className="meta-item"><CalendarDays size={11} />{formatDate(ticket.timestamp || ticket.createdAt)}</span>
+              <span className="meta-item" title="Request date (submitted by the user)">
+                <CalendarDays size={11} />{formatDate(ticket.timestamp || ticket.createdAt)}
+              </span>
               {adminFields.plannedDate && (
                 <span className="meta-item" style={{ color: 'var(--primary)' }}>
                   <Clock size={11} />Planned: {adminFields.plannedDate}
@@ -288,7 +481,7 @@ export default function RequestCard({ ticket, onComplete }) {
             padding: '20px 20px 20px 25px',
             animation: 'fadeIn 0.2s ease'
           }}>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 24 }}>
+            <div className="admin-panel-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 24 }}>
 
               {/* Left: Remarks + Status */}
               <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -300,17 +493,7 @@ export default function RequestCard({ ticket, onComplete }) {
                       textTransform: 'uppercase', letterSpacing: '0.06em' }}>
                       Problem Status
                     </label>
-                    {statusSaving && (
-                      <span style={{ fontSize: '0.6875rem', color: 'var(--muted)', display: 'flex', alignItems: 'center', gap: 4 }}>
-                        <span style={{ width: 10, height: 10, border: '2px solid var(--border)', borderTopColor: 'var(--primary)', borderRadius: '50%', animation: 'spin 0.7s linear infinite', display: 'inline-block' }} />
-                        Saving…
-                      </span>
-                    )}
-                    {statusFlash && !statusSaving && (
-                      <span style={{ fontSize: '0.6875rem', color: 'var(--success)', display: 'flex', alignItems: 'center', gap: 4, animation: 'fadeIn 0.2s ease' }}>
-                        <CheckCircle2 size={11} /> Synced to Sheet
-                      </span>
-                    )}
+                    <SaveIndicator saving={fieldState.status === 'saving'} flash={fieldState.status === 'ok'} failed={fieldState.status === 'fail'} errMsg={fieldErr.status} />
                   </div>
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                     {STATUSES.map(s => {
@@ -320,7 +503,7 @@ export default function RequestCard({ ticket, onComplete }) {
                         <button
                           key={s}
                           onClick={() => handleStatusChange(s)}
-                          disabled={statusSaving}
+                          disabled={fieldState.status === 'saving'}
                           style={{
                             padding: '5px 11px',
                             borderRadius: 'var(--r-full)',
@@ -329,9 +512,9 @@ export default function RequestCard({ ticket, onComplete }) {
                             color: sel ? sc.color : 'var(--ink-3)',
                             fontSize: '0.6875rem',
                             fontWeight: sel ? 700 : 500,
-                            cursor: statusSaving ? 'not-allowed' : 'pointer',
+                            cursor: fieldState.status === 'saving' ? 'not-allowed' : 'pointer',
                             transition: 'all 0.15s',
-                            opacity: statusSaving && !sel ? 0.5 : 1
+                            opacity: fieldState.status === 'saving' && !sel ? 0.5 : 1
                           }}
                         >
                           {s}
@@ -370,7 +553,7 @@ export default function RequestCard({ ticket, onComplete }) {
               {/* Right: Purchase Required + Planned Date + Info */}
               <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
 
-                {/* Purchase Required */}
+                {/* Purchase Status */}
                 <div>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
                     <label style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--muted)',
@@ -378,17 +561,7 @@ export default function RequestCard({ ticket, onComplete }) {
                       <ShoppingCart size={11} style={{ display: 'inline', marginRight: 4 }} />
                       Purchase Status
                     </label>
-                    {purchaseSaving && (
-                      <span style={{ fontSize: '0.6875rem', color: 'var(--muted)', display: 'flex', alignItems: 'center', gap: 4 }}>
-                        <span style={{ width: 10, height: 10, border: '2px solid var(--border)', borderTopColor: 'var(--primary)', borderRadius: '50%', animation: 'spin 0.7s linear infinite', display: 'inline-block' }} />
-                        Saving…
-                      </span>
-                    )}
-                    {purchaseFlash && !purchaseSaving && (
-                      <span style={{ fontSize: '0.6875rem', color: 'var(--success)', display: 'flex', alignItems: 'center', gap: 4, animation: 'fadeIn 0.2s ease' }}>
-                        <CheckCircle2 size={11} /> Synced to Sheet
-                      </span>
-                    )}
+                    <SaveIndicator saving={fieldState.purchase === 'saving'} flash={fieldState.purchase === 'ok'} failed={fieldState.purchase === 'fail'} errMsg={fieldErr.purchase} />
                   </div>
                   <div style={{ display: 'flex', gap: 6 }}>
                     {PURCHASE_OPTIONS.map(opt => {
@@ -398,7 +571,7 @@ export default function RequestCard({ ticket, onComplete }) {
                         <button
                           key={opt}
                           onClick={() => handlePurchaseChange(opt)}
-                          disabled={purchaseSaving}
+                          disabled={fieldState.purchase === 'saving'}
                           style={{
                             flex: 1,
                             padding: '8px 0',
@@ -408,9 +581,9 @@ export default function RequestCard({ ticket, onComplete }) {
                             color: sel ? pc.color : 'var(--muted)',
                             fontSize: '0.8rem',
                             fontWeight: sel ? 700 : 400,
-                            cursor: purchaseSaving ? 'not-allowed' : 'pointer',
+                            cursor: fieldState.purchase === 'saving' ? 'not-allowed' : 'pointer',
                             transition: 'all 0.15s',
-                            opacity: purchaseSaving && !sel ? 0.5 : 1
+                            opacity: fieldState.purchase === 'saving' && !sel ? 0.5 : 1
                           }}
                         >
                           {pc.label}
@@ -418,19 +591,27 @@ export default function RequestCard({ ticket, onComplete }) {
                       );
                     })}
                   </div>
+                  {adminFields.purchaseRequired === 'YES' && !adminFields.plannedDate && (
+                    <p style={{ fontSize: '0.75rem', color: '#D97706', marginTop: 6, display: 'flex', alignItems: 'center', gap: 4 }}>
+                      <AlertCircle size={11} /> Set a Planned Date so this purchase reappears for follow-up.
+                    </p>
+                  )}
                 </div>
 
-                {/* Planned Date */}
+                {/* Planned Date — auto-saves on change */}
                 <div>
-                  <label style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--muted)',
-                    textTransform: 'uppercase', letterSpacing: '0.06em', display: 'block', marginBottom: 6 }}>
-                    <CalendarDays size={11} style={{ display: 'inline', marginRight: 4 }} />
-                    Planned Date
-                  </label>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+                    <label style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--muted)',
+                      textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+                      <CalendarDays size={11} style={{ display: 'inline', marginRight: 4 }} />
+                      Planned Date
+                    </label>
+                    <SaveIndicator saving={fieldState.planned === 'saving'} flash={fieldState.planned === 'ok'} failed={fieldState.planned === 'fail'} errMsg={fieldErr.planned} />
+                  </div>
                   <input
                     type="date"
                     value={adminFields.plannedDate}
-                    onChange={e => updateAdmin('plannedDate', e.target.value)}
+                    onChange={e => handlePlannedDateChange(e.target.value)}
                     style={{
                       width: '100%',
                       padding: '9px 12px',
@@ -454,6 +635,7 @@ export default function RequestCard({ ticket, onComplete }) {
                     ['Ticket ID',    ticket.ticketId,                   Tag],
                     ['Submitted',    formatDate(ticket.timestamp || ticket.createdAt), CalendarDays],
                     ['Actual Date',  ticket.actualDate || '—',          CheckCircle2],
+                    ['Last Update',  ticket.lastUpdated ? `${formatDate(ticket.lastUpdated)}${ticket.updatedBy ? ` · ${ticket.updatedBy}` : ''}` : '—', History],
                   ].map(([lbl, val, Icon]) => (
                     <div key={lbl} style={{ display: 'flex', gap: 6, fontSize: '0.8125rem', marginBottom: 6 }}>
                       <Icon size={12} color="var(--muted)" style={{ flexShrink: 0, marginTop: 2 }} />
@@ -465,8 +647,8 @@ export default function RequestCard({ ticket, onComplete }) {
               </div>
             </div>
 
-            {/* Save admin fields button */}
-            <div style={{ marginTop: 16, display: 'flex', alignItems: 'center', gap: 10 }}>
+            {/* Save admin fields button + history */}
+            <div style={{ marginTop: 16, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <button
                 className="btn btn-primary btn-sm"
                 onClick={saveAdminFields}
@@ -483,14 +665,29 @@ export default function RequestCard({ ticket, onComplete }) {
                   <CheckCircle2 size={14} /> Saved to Sheet!
                 </span>
               )}
+              {savedFailed && (
+                <span style={{ fontSize: '0.8125rem', color: '#DC2626', display: 'flex', alignItems: 'center', gap: 4 }}>
+                  <AlertCircle size={14} /> Save failed — check connection and retry.
+                </span>
+              )}
             </div>
+
+            <TicketHistory ticketId={ticket.ticketId} />
           </div>
         )}
 
         {/* ── Action bar ── */}
         <div className="request-card-actions">
-          <button className="btn btn-success btn-sm" onClick={() => setShowComplete(true)}>
-            <CheckCircle2 size={14} /> Mark as Solved
+          <button
+            className="btn btn-success btn-sm"
+            onClick={() => setShowComplete(true)}
+            title={adminFields.purchaseRequired === 'YES'
+              ? 'Purchase pending — complete the purchase before solving'
+              : 'Open the resolution checklist'}
+            style={adminFields.purchaseRequired === 'YES' ? { opacity: 0.65 } : undefined}
+          >
+            {adminFields.purchaseRequired === 'YES' ? <Lock size={14} /> : <CheckCircle2 size={14} />}
+            Mark as Solved
           </button>
           <button className="btn btn-outline btn-sm" onClick={() => setExpanded(x => !x)}>
             <MessageSquare size={13} />

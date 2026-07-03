@@ -1,16 +1,26 @@
 import { useState, useEffect, useCallback } from 'react';
-import { RefreshCw, Inbox, AlertTriangle } from 'lucide-react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { RefreshCw, Inbox, AlertTriangle, X } from 'lucide-react';
 import Header from '../components/common/Header';
 import StatsCards from '../components/admin/StatsCards';
 import FilterBar from '../components/admin/FilterBar';
 import RequestCard from '../components/admin/RequestCard';
 import Pagination from '../components/common/Pagination';
 import { fetchRequests } from '../services/sheetsService';
-import { computeStats, getSLAInfo } from '../utils/helpers';
+import { computeStats, getSLAInfo, isPlannedForToday } from '../utils/helpers';
 
 const PRIORITY_ORDER = { Critical: 0, High: 1, Medium: 2, Low: 3 };
 const INIT_FILTERS   = { search: '', department: '', priority: '', status: '', purchaseRequired: '', sort: 'newest' };
 const PER_PAGE       = 10;
+
+// Quick-filter predicates driven by the dashboard stat cards
+const QUICK_FILTERS = {
+  pending:      { label: 'Pending / Open',  test: r => r.status !== 'Resolved' },
+  high:         { label: 'High Priority',   test: r => r.priority === 'High' },
+  critical:     { label: 'Critical',        test: r => r.priority === 'Critical' },
+  overdue:      { label: 'SLA Breached',    test: r => getSLAInfo(r.timestamp || r.createdAt).isOverdue && r.status !== 'Resolved' },
+  plannedToday: { label: 'Planned Today',   test: r => isPlannedForToday(r.plannedDate) },
+};
 
 export default function AdminPage() {
   const [requests, setRequests] = useState([]);
@@ -19,6 +29,21 @@ export default function AdminPage() {
   const [filters,  setFilters]  = useState(INIT_FILTERS);
   const [lastSync, setLastSync] = useState(null);
   const [page,     setPage]     = useState(1);
+  const navigate = useNavigate();
+
+  // Quick filter is URL-driven (?view=critical) so cards & links can deep-link
+  const [searchParams, setSearchParams] = useSearchParams();
+  const quickParam = searchParams.get('view') || '';
+  const quick = QUICK_FILTERS[quickParam] ? quickParam : '';
+
+  function setQuick(key) {
+    if (!key || key === 'all' || key === quick) {
+      setSearchParams({}, { replace: true });
+    } else {
+      setSearchParams({ view: key }, { replace: true });
+    }
+    setPage(1);
+  }
 
   const loadRequests = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -49,6 +74,7 @@ export default function AdminPage() {
 
   // ── Filter + Sort ──
   const filtered = requests.filter(r => {
+    if (quick && !QUICK_FILTERS[quick].test(r)) return false;
     const q = filters.search.toLowerCase();
     if (q) {
       const hay = `${r.ticketId} ${r.name} ${r.email} ${r.department} ${r.issue}`.toLowerCase();
@@ -115,8 +141,36 @@ export default function AdminPage() {
             </div>
           )}
 
-          <StatsCards stats={stats} />
+          {/* Interactive bento stats — every card opens its filtered view */}
+          <StatsCards
+            stats={stats}
+            activeFilter={quick}
+            onFilter={setQuick}
+            onNavigate={href => navigate(href)}
+          />
 
+          {/* Active quick-filter chip */}
+          {quick && (
+            <div style={{
+              display: 'flex', alignItems: 'center', gap: 8, marginBottom: 14,
+              animation: 'fadeIn 0.2s ease'
+            }}>
+              <span style={{
+                display: 'inline-flex', alignItems: 'center', gap: 6,
+                background: 'var(--primary-xlight)', color: 'var(--primary-dark)',
+                border: '1px solid var(--primary-light)', borderRadius: 'var(--r-full)',
+                padding: '5px 12px', fontSize: '0.8125rem', fontWeight: 700
+              }}>
+                Viewing: {QUICK_FILTERS[quick].label}
+                <button onClick={() => setQuick('')} style={{
+                  background: 'none', border: 'none', cursor: 'pointer',
+                  color: 'var(--primary-dark)', display: 'flex', alignItems: 'center'
+                }}>
+                  <X size={13} />
+                </button>
+              </span>
+            </div>
+          )}
 
           <FilterBar filters={filters} onChange={f => { setFilters(f); setPage(1); }} count={filtered.length} total={requests.length} />
 
@@ -137,6 +191,11 @@ export default function AdminPage() {
               <p>{requests.length === 0
                 ? 'Requests submitted by employees will appear here.'
                 : 'Try adjusting your search or filter criteria.'}</p>
+              {quick && (
+                <button className="btn btn-outline btn-sm" onClick={() => setQuick('')} style={{ marginTop: 12 }}>
+                  Clear quick filter
+                </button>
+              )}
             </div>
           ) : (
             <>

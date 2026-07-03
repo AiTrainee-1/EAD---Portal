@@ -2,15 +2,15 @@ import { useState, useEffect, useCallback } from 'react';
 import {
   RefreshCw, Clock, AlertTriangle,
   Building2, Mail, Phone, ShoppingCart,
-  CheckCircle2, Zap, AlarmClock
+  CheckCircle2, Zap, AlarmClock, CalendarDays, ShoppingBag
 } from 'lucide-react';
 import Header from '../components/common/Header';
 import Pagination from '../components/common/Pagination';
 import { fetchRequests } from '../services/sheetsService';
 import {
   PRIORITY_CONFIG, STATUS_CONFIG, PURCHASE_CONFIG,
-  getSLAInfo, isSLADueToday, isDueTomorrow,
-  urgencyScore, formatDate
+  getSLAInfo, isSLADueToday, isDueTomorrow, isPlannedForToday,
+  urgencyScore, formatDate, getPurchaseDueInfo
 } from '../utils/helpers';
 
 const PER_PAGE = 10;
@@ -187,22 +187,40 @@ function TicketList({ tickets, emptyMessage }) {
   return (
     <>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 16 }}>
-        {pageItems.map(ticket => (
-          <ReminderTicketRow
-            key={ticket.ticketId}
-            ticket={ticket}
-            badge={isPlannedForToday(ticket.plannedDate) ? (
-              <span style={{
-                display: 'inline-flex', alignItems: 'center', gap: 4,
-                padding: '2px 8px', borderRadius: 'var(--r-full)',
-                background: '#EFF6FF', color: '#2563EB', border: '1px solid #BFDBFE',
-                fontSize: '0.6875rem', fontWeight: 700
-              }}>
-                📌 Planned Today
-              </span>
-            ) : null}
-          />
-        ))}
+        {pageItems.map(ticket => {
+          const purchaseDue = getPurchaseDueInfo(ticket);
+          return (
+            <ReminderTicketRow
+              key={ticket.ticketId}
+              ticket={ticket}
+              badge={
+                <>
+                  {isPlannedForToday(ticket.plannedDate) && (
+                    <span style={{
+                      display: 'inline-flex', alignItems: 'center', gap: 4,
+                      padding: '2px 8px', borderRadius: 'var(--r-full)',
+                      background: '#EFF6FF', color: '#2563EB', border: '1px solid #BFDBFE',
+                      fontSize: '0.6875rem', fontWeight: 700
+                    }}>
+                      📌 Planned Today
+                    </span>
+                  )}
+                  {purchaseDue && purchaseDue.state !== 'scheduled' && (
+                    <span style={{
+                      display: 'inline-flex', alignItems: 'center', gap: 4,
+                      padding: '2px 8px', borderRadius: 'var(--r-full)',
+                      background: purchaseDue.bg, color: purchaseDue.color,
+                      border: `1px solid ${purchaseDue.border}`,
+                      fontSize: '0.6875rem', fontWeight: 700
+                    }}>
+                      🛒 Purchase: {purchaseDue.label}
+                    </span>
+                  )}
+                </>
+              }
+            />
+          );
+        })}
       </div>
       <Pagination
         total={tickets.length}
@@ -241,6 +259,19 @@ export default function RemindersPage() {
   }, [load]);
 
   const active = requests.filter(r => r.status !== 'Resolved');
+
+  // Purchase follow-ups: pending purchases whose planned date has arrived or passed
+  const purchaseFollowUps = active
+    .filter(r => {
+      const due = getPurchaseDueInfo(r);
+      return due && (due.state === 'overdue' || due.state === 'dueToday' || due.state === 'approaching');
+    })
+    .sort((a, b) => (getPurchaseDueInfo(a)?.days ?? 99) - (getPurchaseDueInfo(b)?.days ?? 99));
+
+  // Tickets the admin planned to resolve today
+  const plannedTodayTickets = active
+    .filter(r => isPlannedForToday(r.plannedDate))
+    .sort((a, b) => urgencyScore(a) - urgencyScore(b));
 
   // Overdue tickets (past 3-day SLA)
   const overdueTickets = active
@@ -286,13 +317,15 @@ export default function RemindersPage() {
           </div>
 
           {/* ── Summary Overview Bar ── */}
-          <div style={{
-            display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 12, marginBottom: 28
+          <div className="reminder-summary-grid" style={{
+            display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 12, marginBottom: 28
           }}>
             {[
-              { icon: <AlertTriangle size={18} />, num: overdueTickets.length,   label: 'Overdue',      bg: '#FEF2F2', color: '#DC2626', border: '#FCA5A5' },
-              { icon: <Zap size={18} />,           num: dueTodayTickets.length,   label: 'Due Today',    bg: '#FFF7ED', color: '#EA580C', border: '#FDBA74' },
-              { icon: <Clock size={18} />,         num: dueTomorrowTickets.length,label: 'Due Tomorrow', bg: '#FFFBEB', color: '#D97706', border: '#FCD34D' },
+              { icon: <AlertTriangle size={18} />, num: overdueTickets.length,     label: 'SLA Overdue',       bg: '#FEF2F2', color: '#DC2626', border: '#FCA5A5' },
+              { icon: <Zap size={18} />,           num: dueTodayTickets.length,     label: 'SLA Due Today',     bg: '#FFF7ED', color: '#EA580C', border: '#FDBA74' },
+              { icon: <Clock size={18} />,         num: dueTomorrowTickets.length,  label: 'SLA Due Tomorrow',  bg: '#FFFBEB', color: '#D97706', border: '#FCD34D' },
+              { icon: <ShoppingBag size={18} />,   num: purchaseFollowUps.length,   label: 'Purchase Follow-ups', bg: '#FDF2F8', color: '#BE185D', border: '#F9A8D4' },
+              { icon: <CalendarDays size={18} />,  num: plannedTodayTickets.length, label: 'Planned Today',     bg: '#EFF6FF', color: '#2563EB', border: '#BFDBFE' },
             ].map(({ icon, num, label, bg, color, border }) => (
               <div key={label} style={{
                 background: bg, border: `1px solid ${border}`,
@@ -329,7 +362,45 @@ export default function RemindersPage() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
 
               {/* ══════════════════════════════════════════
-                  SECTION 1 — SLA ALERTS
+                  SECTION 1 — PURCHASE & PLANNED-DATE FOLLOW-UPS
+              ══════════════════════════════════════════ */}
+
+              {/* Purchase follow-ups: pending purchases whose planned date arrived */}
+              <ReminderSection
+                icon={<ShoppingBag size={18} color="#BE185D" />}
+                title="Purchase Follow-ups"
+                subtitle="Pending purchases whose planned date has arrived — verify completion"
+                count={purchaseFollowUps.length}
+                accentColor="#BE185D"
+                accentBg="#FDF2F8"
+                accentBorder="#F9A8D4"
+                defaultOpen={purchaseFollowUps.length > 0}
+              >
+                <TicketList
+                  tickets={purchaseFollowUps}
+                  emptyMessage="No purchase follow-ups pending. All planned purchases are on track."
+                />
+              </ReminderSection>
+
+              {/* Planned for today */}
+              <ReminderSection
+                icon={<CalendarDays size={18} color="#2563EB" />}
+                title="Planned for Today"
+                subtitle="Tickets you committed to resolve today"
+                count={plannedTodayTickets.length}
+                accentColor="#2563EB"
+                accentBg="#EFF6FF"
+                accentBorder="#BFDBFE"
+                defaultOpen={plannedTodayTickets.length > 0}
+              >
+                <TicketList
+                  tickets={plannedTodayTickets}
+                  emptyMessage="Nothing planned for today."
+                />
+              </ReminderSection>
+
+              {/* ══════════════════════════════════════════
+                  SECTION 2 — SLA ALERTS
               ══════════════════════════════════════════ */}
 
               {/* Overdue */}
